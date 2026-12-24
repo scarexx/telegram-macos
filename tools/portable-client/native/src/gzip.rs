@@ -4,10 +4,22 @@ use crate::memory::{input, output};
 
 pub struct Bytes(Vec<u8>);
 
+fn initial_capacity(source: &[u8], limit: usize) -> usize {
+    let base = source.len().saturating_mul(2);
+    let hinted = if source.starts_with(&[0x1f, 0x8b]) && source.len() >= 18 {
+        let tail = &source[source.len() - 4..];
+        let isize_hint = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as usize;
+        isize_hint.max(base)
+    } else {
+        base
+    };
+    hinted.min(limit).min(4 << 20)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pc_gzip_decompress(data: *const u8, length: usize, limit: usize) -> *mut Bytes {
     let source = unsafe { input(data, length) };
-    let cap = source.len().saturating_mul(2).min(limit).min(1 << 20);
+    let cap = initial_capacity(source, limit);
     let mut result = Vec::with_capacity(cap);
     let max_read = (limit as u64).saturating_add(1);
     let read = if source.starts_with(&[0x1f, 0x8b]) {
@@ -67,6 +79,9 @@ mod tests {
         let mut comp_buf = vec![0u8; comp_len];
         unsafe { pc_bytes_take(compressed, comp_buf.as_mut_ptr(), comp_buf.len()) };
 
+        assert_eq!(initial_capacity(&comp_buf, usize::MAX), payload.len());
+        assert_eq!(initial_capacity(&comp_buf, 128), 128);
+
         let opened = unsafe { pc_gzip_decompress(comp_buf.as_ptr(), comp_buf.len(), usize::MAX) };
         assert!(!opened.is_null());
         let out_len = unsafe { pc_bytes_length(opened) };
@@ -76,5 +91,14 @@ mod tests {
 
         let too_small = unsafe { pc_gzip_decompress(comp_buf.as_ptr(), comp_buf.len(), payload.len() - 1) };
         assert!(too_small.is_null());
+    }
+
+    #[test]
+    fn caps_hostile_isize_hint() {
+        let mut hostile = vec![0u8; 18];
+        hostile[0] = 0x1f;
+        hostile[1] = 0x8b;
+        hostile[14..18].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(initial_capacity(&hostile, usize::MAX), 4 << 20);
     }
 }

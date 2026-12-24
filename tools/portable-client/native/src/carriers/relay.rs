@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -235,6 +235,7 @@ pub struct Relay {
     session: Option<Session>,
     lanes: BTreeMap<u32, Lane>,
     streams: BTreeMap<u32, Stream>,
+    owners: HashMap<u64, u32>,
     next: u32,
     turn: u32,
     limit: Option<Instant>,
@@ -242,6 +243,11 @@ pub struct Relay {
     steady: Option<Instant>,
     attempts: u32,
     leaving: Vec<Pipe>,
+    scratch_ids: Vec<u32>,
+    scratch_gone: Vec<usize>,
+    batch_buf: Vec<u8>,
+    frame_buf: Vec<u8>,
+    messages_buf: Vec<Message>,
 }
 
 impl Relay {
@@ -255,6 +261,7 @@ impl Relay {
             session: None,
             lanes: BTreeMap::new(),
             streams: BTreeMap::new(),
+            owners: HashMap::new(),
             next: 1,
             turn: 0,
             limit: None,
@@ -262,6 +269,11 @@ impl Relay {
             steady: None,
             attempts: 0,
             leaving: Vec::new(),
+            scratch_ids: Vec::new(),
+            scratch_gone: Vec::new(),
+            batch_buf: Vec::new(),
+            frame_buf: Vec::new(),
+            messages_buf: Vec::new(),
         }
     }
 
@@ -315,6 +327,7 @@ impl Relay {
         for lane in std::mem::take(&mut self.lanes).into_values() {
             lane.close(wire);
         }
+        self.owners.clear();
         for stream in std::mem::take(&mut self.streams).into_values() {
             self.sink.closed(stream.owner, Some(failure));
         }
@@ -328,17 +341,34 @@ impl Relay {
         self.attempts = (self.attempts + 1).min(5);
     }
 
+    fn remove_stream(&mut self, id: u32) -> Option<Stream> {
+        let stream = self.streams.remove(&id)?;
+        if self.owners.get(&stream.owner) == Some(&id) {
+            self.owners.remove(&stream.owner);
+        }
+        Some(stream)
+    }
+
     pub fn open<O: Send + 'static>(&mut self, wire: &mut Wire<O>, owner: u64) {
         if self.next > frames::LAST_STREAM {
             self.fail(wire, Failure::Lost);
         }
+        if let Some(previous) = self.owners.remove(&owner)
+            && let Some(stream) = self.streams.remove(&previous)
+            && stream.until.is_none()
+        {
+            self.hang_up(wire, previous);
+        }
+        let id = self.next;
         let stream = Stream { owner, until: Some(Instant::now() + self.pace.open), output: ByteQueue::new(), credit: CREDIT, room: CREDIT, eaten: 0, held: 0, paused: false };
-        self.streams.insert(self.next, stream);
+        self.streams.insert(id, stream);
+        self.owners.insert(owner, id);
         self.next += 1;
     }
 
     fn find(&mut self, owner: u64) -> Option<(u32, &mut Stream)> {
-        self.streams.iter_mut().find(|(_, stream)| stream.owner == owner).map(|(id, stream)| (*id, stream))
+        let id = *self.owners.get(&owner)?;
+        self.streams.get_mut(&id).map(|stream| (id, stream))
     }
 
     pub fn write(&mut self, owner: u64, bytes: &[u8]) {
@@ -358,7 +388,7 @@ impl Relay {
     pub fn close<O: Send + 'static>(&mut self, wire: &mut Wire<O>, owner: u64) {
         if let Some((id, stream)) = self.find(owner) {
             let waits = stream.until.is_some();
-            self.streams.remove(&id);
+            self.remove_stream(id);
             if !waits {
                 self.hang_up(wire, id);
             }
@@ -520,7 +550,7 @@ impl Relay {
     fn pushed<O: Send + 'static>(&mut self, wire: &mut Wire<O>, id: u32, answer: Result<Answer, Failure>) {
         let Some(Lane { way: Way::Poll { down, sequence, .. }, .. }) = self.lanes.get_mut(&id) else { return };
         match answer {
-            Ok(answer) if answer.head.status == 204 && answer.head.field("X-Up-Ack") == Some(&sequence.to_string()) => {
+            Ok(answer) if answer.head.status == 204 && answer.head.field("X-Up-Ack").and_then(|value| value.parse::<u64>().ok()) == Some(*sequence) => {
                 *sequence += 1;
                 if down.call.is_none() {
                     self.poll(id, Duration::ZERO);
@@ -561,37 +591,48 @@ impl Relay {
         if let Some(lane) = self.lanes.remove(&id) {
             lane.close(wire);
         }
-        if let Some(stream) = self.streams.remove(&id) {
+        if let Some(stream) = self.remove_stream(id) {
             self.sink.closed(stream.owner, failure);
         }
     }
 
     fn heard<O: Send + 'static>(&mut self, wire: &mut Wire<O>, id: u32, event: Event<O>) {
-        let Some(Lane { way: Way::Socket { link, socket, open, input, heard, asked }, .. }) = self.lanes.get_mut(&id) else { return };
+        let mut messages = std::mem::take(&mut self.messages_buf);
+        messages.clear();
+        let Some(Lane { way: Way::Socket { link, socket, open, input, heard, asked }, .. }) = self.lanes.get_mut(&id) else {
+            self.messages_buf = messages;
+            return;
+        };
         let bytes = match event {
             Event::Data(_, bytes) => bytes,
             Event::End(_, failure) => {
                 let failure = failure.unwrap_or(if *open { Failure::Lost } else { Failure::Protocol });
-                return if *open && id != 0 { self.drop_lane(wire, id, Some(failure)) } else { self.fail(wire, failure) };
+                let open_lane = *open && id != 0;
+                self.messages_buf = messages;
+                return if open_lane { self.drop_lane(wire, id, Some(failure)) } else { self.fail(wire, failure) };
             }
-            _ => return,
+            _ => {
+                self.messages_buf = messages;
+                return;
+            }
         };
         (*heard, *asked) = (Instant::now(), false);
         let (opened, link) = (*open, *link);
-        let (mut messages, mut unread) = (Vec::new(), std::mem::take(input));
+        let mut unread = std::mem::take(input);
         let end = socket.feed(&bytes, &mut messages);
-        for message in messages {
+        for message in messages.drain(..) {
             match message {
                 Message::Open => *open = true,
                 Message::Data(data) => unread.extend(&data),
                 Message::Ping(payload) => {
-                    let mut pong = Vec::new();
-                    web::mask(web::PONG, &payload, random(), &mut pong);
-                    wire.write(link, &pong);
+                    self.frame_buf.clear();
+                    web::mask(web::PONG, &payload, random(), &mut self.frame_buf);
+                    wire.write(link, &self.frame_buf);
                 }
                 Message::Pong => {}
             }
         }
+        self.messages_buf = messages;
         if !opened && *open && id == 0 {
             self.ready();
         }
@@ -640,13 +681,16 @@ impl Relay {
                 }
                 fits
             }
-            FrameRef::Window(_, credit) => {
-                stream.credit += credit;
-                stream.credit <= u32::MAX as usize
-            }
+            FrameRef::Window(_, credit) => match stream.credit.checked_add(credit) {
+                Some(updated) if updated <= u32::MAX as usize => {
+                    stream.credit = updated;
+                    true
+                }
+                _ => false,
+            },
             _ => {
                 let owner = stream.owner;
-                self.streams.remove(&id);
+                self.remove_stream(id);
                 self.sink.closed(owner, None);
                 if self.has_lanes() && self.has_sockets() {
                     self.drop_lane(wire, id, None);
@@ -654,7 +698,7 @@ impl Relay {
                 true
             }
         };
-        if !sound && let Some(stream) = self.streams.remove(&id) {
+        if !sound && let Some(stream) = self.remove_stream(id) {
             self.sink.closed(stream.owner, Some(Failure::Protocol));
             self.hang_up(wire, id);
         }
@@ -663,13 +707,18 @@ impl Relay {
 
     pub fn pump<O: Send + 'static>(&mut self, wire: &mut Wire<O>) {
         if matches!(self.step, Step::Ready) {
-            let waiting: Vec<u32> = self.streams.iter().filter(|(_, stream)| stream.until.is_some()).map(|(id, _)| *id).collect();
-            for id in waiting {
+            let mut ids = std::mem::take(&mut self.scratch_ids);
+            ids.clear();
+            ids.extend(self.streams.iter().filter(|(_, stream)| stream.until.is_some()).map(|(&id, _)| id));
+            for &id in &ids {
                 self.launch(wire, id);
             }
-            for id in self.lanes.keys().copied().collect::<Vec<_>>() {
+            ids.clear();
+            ids.extend(self.lanes.keys().copied());
+            for &id in &ids {
                 while self.push(wire, id) {}
             }
+            self.scratch_ids = ids;
         }
     }
 
@@ -679,39 +728,52 @@ impl Relay {
             Some(Way::Socket { link, open: true, .. }) if wire.waiting(*link) < CHUNK => CHUNK,
             _ => return false,
         };
-        let batch = self.batch(id, limit);
-        let (Some(lane), Some(session), Some(door), false) = (self.lanes.get_mut(&id), &self.session, &self.door, batch.is_empty()) else { return false };
-        match &mut lane.way {
-            Way::Poll { up, sequence, .. } => {
-                let (bearer, sequence, lane) = (bearer(&session.token), sequence.to_string(), id.to_string());
-                let fields = [("Authorization", &bearer[..]), BINARY, ("X-Up-Seq", &sequence), ("X-Lane-ID", &lane)];
-                up.send(wire, door.request("POST", "api/v1/up", &fields[..if session.lanes { 4 } else { 3 }], Some(&batch)), self.pace.push, TRIES);
+        let mut batch = std::mem::take(&mut self.batch_buf);
+        self.fill_batch(id, limit, &mut batch);
+        let sent = if let (Some(lane), Some(session), Some(door), false) = (self.lanes.get_mut(&id), &self.session, &self.door, batch.is_empty()) {
+            match &mut lane.way {
+                Way::Poll { up, sequence, .. } => {
+                    let (bearer, sequence, lane) = (bearer(&session.token), sequence.to_string(), id.to_string());
+                    let fields = [("Authorization", &bearer[..]), BINARY, ("X-Up-Seq", &sequence), ("X-Lane-ID", &lane)];
+                    up.send(wire, door.request("POST", "api/v1/up", &fields[..if session.lanes { 4 } else { 3 }], Some(&batch)), self.pace.push, TRIES);
+                }
+                Way::Socket { link, .. } => {
+                    self.frame_buf.clear();
+                    self.frame_buf.reserve(batch.len() + 14);
+                    web::mask(web::BINARY, &batch, random(), &mut self.frame_buf);
+                    wire.write(*link, &self.frame_buf);
+                }
             }
-            Way::Socket { link, .. } => {
-                let mut message = Vec::with_capacity(batch.len() + 14);
-                web::mask(web::BINARY, &batch, random(), &mut message);
-                wire.write(*link, &message);
-            }
-        }
-        true
+            true
+        } else {
+            false
+        };
+        batch.clear();
+        self.batch_buf = batch;
+        sent
     }
 
-    fn batch(&mut self, lane: u32, limit: usize) -> Vec<u8> {
+    fn fill_batch(&mut self, lane: u32, limit: usize, batch: &mut Vec<u8>) {
+        batch.clear();
         let lanes = self.has_lanes();
-        let mut batch = self.lanes.get_mut(&lane).map(|lane| std::mem::take(&mut lane.control)).unwrap_or_default();
+        if let Some(lane_state) = self.lanes.get_mut(&lane)
+            && !lane_state.control.is_empty()
+        {
+            batch.extend_from_slice(&lane_state.control);
+            lane_state.control.clear();
+        }
         loop {
             let ready = |(_, stream): &(&u32, &Stream)| stream.until.is_none() && !stream.output.is_empty() && stream.credit > 0;
             let next = if lanes { self.streams.get_key_value(&lane).filter(ready) } else { self.streams.range(self.turn + 1..).chain(self.streams.range(..=self.turn)).find(ready) };
             let (Some((&id, _)), Some(space @ 1..)) = (next, limit.checked_sub(batch.len() + HEADER)) else { break };
             let Some(stream) = self.streams.get_mut(&id) else { break };
             let count = stream.output.len().min(stream.credit).min(CHUNK).min(space);
-            frames::put(Kind::Data, id, &stream.output.as_slice()[..count], &mut batch);
+            frames::put(Kind::Data, id, &stream.output.as_slice()[..count], batch);
             stream.output.consume(count);
             stream.credit -= count;
             self.turn = id;
             self.sink.sent(stream.owner, count);
         }
-        batch
     }
 
     pub fn tick<O: Send + 'static>(&mut self, wire: &mut Wire<O>) {
@@ -727,8 +789,11 @@ impl Relay {
             self.again = None;
             self.settle(wire);
         }
-        for id in self.streams.iter().filter(|(_, stream)| is_due(stream.until)).map(|(id, _)| *id).collect::<Vec<_>>() {
-            if let Some(stream) = self.streams.remove(&id) {
+        let mut ids = std::mem::take(&mut self.scratch_ids);
+        ids.clear();
+        ids.extend(self.streams.iter().filter(|(_, stream)| is_due(stream.until)).map(|(&id, _)| id));
+        for &id in &ids {
+            if let Some(stream) = self.remove_stream(id) {
                 self.sink.closed(stream.owner, Some(Failure::Silent));
             }
         }
@@ -737,16 +802,20 @@ impl Relay {
         {
             self.greeted(wire, answer);
         }
-        let mut gone = Vec::new();
+        let mut gone = std::mem::take(&mut self.scratch_gone);
+        gone.clear();
         for (at, pipe) in self.leaving.iter_mut().enumerate() {
             if pipe.tick(wire, now).is_some() {
                 gone.push(at);
             }
         }
-        for at in gone.into_iter().rev() {
+        for at in gone.drain(..).rev() {
             self.leaving.swap_remove(at);
         }
-        for id in self.lanes.keys().copied().collect::<Vec<_>>() {
+        self.scratch_gone = gone;
+        ids.clear();
+        ids.extend(self.lanes.keys().copied());
+        for &id in &ids {
             let answers = match self.lanes.get_mut(&id).map(|lane| &mut lane.way) {
                 Some(Way::Poll { up, down, .. }) => (up.tick(wire, now), down.tick(wire, now)),
                 Some(Way::Socket { link, open, heard, asked, .. }) if *heard + self.pace.silence <= now => {
@@ -755,9 +824,9 @@ impl Relay {
                         wire.close(link);
                         self.heard(wire, id, Event::End(link, Some(Failure::Lost)));
                     } else {
-                        let mut ping = Vec::new();
-                        web::mask(web::PING, &[], random(), &mut ping);
-                        wire.write(*link, &ping);
+                        self.frame_buf.clear();
+                        web::mask(web::PING, &[], random(), &mut self.frame_buf);
+                        wire.write(*link, &self.frame_buf);
                         (*heard, *asked) = (now, true);
                     }
                     continue;
@@ -771,6 +840,7 @@ impl Relay {
                 self.polled(wire, id, answer);
             }
         }
+        self.scratch_ids = ids;
     }
 
     pub fn due(&self) -> Option<Instant> {
@@ -797,14 +867,18 @@ fn random<const N: usize>() -> [u8; N] {
     OsRandom::new().array()
 }
 
+fn is_token_bytes(bytes: &[u8]) -> bool {
+    bytes.len() == TOKEN && bytes.iter().all(|&byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 fn is_token(text: &str) -> bool {
-    text.len() == TOKEN && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    is_token_bytes(text.as_bytes())
 }
 
 fn token(page: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(page);
-    let mut tokens = text.split('"').filter(|part| is_token(part));
-    tokens.next().filter(|token| tokens.all(|other| other == *token)).map(str::to_owned)
+    let mut tokens = page.split(|&byte| byte == b'"').filter(|part| is_token_bytes(part));
+    let first = tokens.next()?;
+    tokens.all(|other| other == first).then(|| std::str::from_utf8(first).ok().map(str::to_owned)).flatten()
 }
 
 #[cfg(test)]
@@ -832,6 +906,10 @@ mod tests {
         assert_eq!(page(format!(r#"a="{one}",b="{two}""#)), None);
         assert_eq!(page(format!(r#"a="{one}x",b="{}""#, "ü".repeat(20))), None);
         assert_eq!(page("<h1>Our site</h1>".into()), None);
+        let mut non_utf8 = vec![0xff, 0xfe, b'"'];
+        non_utf8.extend_from_slice(two.as_bytes());
+        non_utf8.extend_from_slice(&[b'"', 0x80]);
+        assert_eq!(token(&non_utf8), Some(two));
     }
 
     #[derive(Default)]
@@ -872,5 +950,27 @@ mod tests {
         assert_eq!(*sink.0.lock().unwrap(), [(7, Some(Failure::Protocol))]);
         assert_eq!(send(1, 1), Ok(()), "what was on its way when the stream ended");
         assert_eq!(send(3, 1), Err(Failure::Protocol), "a stream nobody opened");
+    }
+
+    #[test]
+    fn duplicate_owner_replaces_stream_and_window_overflow_closes_stream() {
+        let (sink, mut wire) = (Arc::new(Full::default()), Wire::<()>::new(Network::system()).unwrap());
+        let mut relay = Relay::new(sink.clone(), Pace::default());
+        relay.aim(&mut wire, Door::new("https://proxy.example.com/?bridge=abc"));
+        relay.open(&mut wire, 42);
+        relay.write(42, b"old");
+        relay.open(&mut wire, 42);
+        assert_eq!(relay.streams.len(), 1);
+        assert_eq!(relay.owners.get(&42), Some(&2));
+        relay.write(42, b"new");
+        assert_eq!(relay.streams.get(&2).unwrap().output.as_slice(), b"new");
+
+        let (mut bytes, mut input) = (Vec::new(), InputBuffer::new());
+        frames::put(Kind::Window, 2, &u32::MAX.to_be_bytes(), &mut bytes);
+        input.extend(&bytes);
+        assert_eq!(relay.receive(&mut wire, 0, &mut input), Ok(()));
+        assert!(relay.streams.is_empty());
+        assert!(relay.owners.is_empty());
+        assert_eq!(*sink.0.lock().unwrap(), [(42, Some(Failure::Protocol))]);
     }
 }

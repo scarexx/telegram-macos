@@ -22,9 +22,16 @@ extern "C" {
 namespace modules_portal {
 
 bool InitializeStubs(const StubPathMap &paths) {
-    for (const auto &path : paths.at(kModulePipewire)) {
+    auto entry = paths.find(kModulePipewire);
+    if (entry == paths.end()) {
+        return false;
+    }
+    for (const auto &path : entry->second) {
         if (void *library = dlopen(path.c_str(), RTLD_LAZY)) {
-            return @LOADS@;
+            if (@LOADS@) {
+                return true;
+            }
+            dlclose(library);
         }
     }
     return false;
