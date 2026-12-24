@@ -48,14 +48,17 @@ impl Question {
             TransportError::Tls(mtproto_core::transport::TlsHelloError::HashMismatch) => Failure::Secret,
             _ => Failure::Protocol,
         })?;
-        match self.transport.next_incoming().map_err(|_| Failure::Protocol)? {
-            Some(Incoming::Packet(packet)) => {
-                let answers = decode_plain_message(&packet).is_ok_and(|message| message.body.starts_with(&[&RES_PQ.to_le_bytes()[..], &self.nonce].concat()));
-                if answers { Ok(true) } else { Err(Failure::Protocol) }
+        while let Some(incoming) = self.transport.next_incoming().map_err(|_| Failure::Protocol)? {
+            match incoming {
+                Incoming::Packet(packet) => {
+                    let answers = decode_plain_message(&packet).is_ok_and(|message| message.body.starts_with(&[&RES_PQ.to_le_bytes()[..], &self.nonce].concat()));
+                    return if answers { Ok(true) } else { Err(Failure::Protocol) };
+                }
+                Incoming::TransportError(_) => return Err(Failure::Telegram),
+                _ => {}
             }
-            Some(Incoming::TransportError(_)) => Err(Failure::Telegram),
-            _ => Ok(false),
         }
+        Ok(false)
     }
 }
 
@@ -201,4 +204,28 @@ fn carry(network: &Network, door: &Door, mut question: Question, until: Instant)
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mtproto_core::transport::{accept_obfuscated_header, encode_frame};
+
+    #[test]
+    fn feed_drains_quick_ack_before_coalesced_res_pq() {
+        let mut question = Question::new(2, None).unwrap();
+        let outgoing = question.transport.take_outgoing();
+        let header: [u8; 64] = outgoing[..64].try_into().unwrap();
+        let mut server = accept_obfuscated_header(&header, None).unwrap();
+        let mut body = Vec::with_capacity(20);
+        body.extend_from_slice(&RES_PQ.to_le_bytes());
+        body.extend_from_slice(&question.nonce);
+        let packet = encode_plain_message(1, &body);
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&0x8000_1234u32.to_be_bytes());
+        let mut rng = OsRandom::new();
+        encode_frame(server.framing, &packet, false, &mut rng, &mut reply);
+        server.encryptor.apply(&mut reply);
+        assert_eq!(question.feed(&reply), Ok(true));
+    }
 }

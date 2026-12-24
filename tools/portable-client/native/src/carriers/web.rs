@@ -46,13 +46,25 @@ impl Head {
         };
         let text = String::from_utf8_lossy(&data[..end]);
         let (first, lines) = text.split_once("\r\n").unwrap_or((&text, ""));
-        let status = first.strip_prefix("HTTP/1.").and_then(|rest| rest.get(2..5)).and_then(|code| code.parse().ok()).ok_or(Failure::Protocol)?;
+        let status = parse_status(first).ok_or(Failure::Protocol)?;
         Ok(Some((Self { status, lines: lines.to_owned() }, end + 4)))
     }
 
     pub fn field(&self, name: &str) -> Option<&str> {
         self.lines.split("\r\n").filter_map(|line| line.split_once(':')).find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim())
     }
+}
+
+fn parse_status(first: &str) -> Option<u16> {
+    let rest = first.strip_prefix("HTTP/1.1 ").or_else(|| first.strip_prefix("HTTP/1.0 "))?;
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3 || !bytes[..3].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if bytes.len() > 3 && bytes[3] != b' ' {
+        return None;
+    }
+    Some(u16::from(bytes[0] - b'0') * 100 + u16::from(bytes[1] - b'0') * 10 + u16::from(bytes[2] - b'0'))
 }
 
 #[derive(Debug)]
@@ -355,5 +367,26 @@ mod tests {
         let body = vec![0x11u8; 1024];
         assert_eq!(request("POST", "example.com", "/api/v1/up", &fields, Some(&body)), request_reference("POST", "example.com", "/api/v1/up", &fields, Some(&body)));
         assert_eq!(request("GET", "example.com", "/api/v1/down", &fields, None), request_reference("GET", "example.com", "/api/v1/down", &fields, None));
+    }
+
+    #[test]
+    fn head_rejects_malformed_http_status_lines() {
+        let take = |raw: &[u8]| {
+            let mut input = InputBuffer::new();
+            input.extend(raw);
+            Head::take(&input).map(|opt| opt.map(|(head, _)| head.status))
+        };
+        assert_eq!(take(b"HTTP/1.1 200 OK\r\n\r\n"), Ok(Some(200)));
+        assert_eq!(take(b"HTTP/1.0 101 Switching Protocols\r\n\r\n"), Ok(Some(101)));
+        assert_eq!(take(b"HTTP/1.1 204\r\n\r\n"), Ok(Some(204)));
+        for bad in [
+            &b"HTTP/1.x +20 OK\r\n\r\n"[..],
+            b"HTTP/1.9 200 OK\r\n\r\n",
+            b"HTTP/1.1\t200 OK\r\n\r\n",
+            b"HTTP/1.1 +20 OK\r\n\r\n",
+            b"HTTP/1.1 2000 OK\r\n\r\n",
+        ] {
+            assert_eq!(take(bad), Err(Failure::Protocol), "{bad:?}");
+        }
     }
 }
