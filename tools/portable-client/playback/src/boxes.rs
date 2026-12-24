@@ -68,6 +68,25 @@ fn number(store: &Store, at: u64, length: usize) -> Option<u64> {
     Some(u64::from(u32::from_be_bytes(bytes)))
 }
 
+fn has_two_nuls(store: &Store, mut at: u64, end: u64) -> Option<bool> {
+    let mut nuls = 0u8;
+    let mut buf = [0u8; 256];
+    while at < end {
+        let len = (end - at).min(buf.len() as u64) as usize;
+        store.read_exact_slice(at, &mut buf[..len])?;
+        for &byte in &buf[..len] {
+            if byte == 0 {
+                nuls += 1;
+                if nuls == 2 {
+                    return Some(true);
+                }
+            }
+        }
+        at += len as u64;
+    }
+    Some(false)
+}
+
 fn walk(store: &Store, inside: [u8; 4], mut at: u64, end: u64, total: &mut Total) -> Option<()> {
     let top = inside == TOP;
     while at < end {
@@ -104,10 +123,45 @@ fn walk(store: &Store, inside: [u8; 4], mut at: u64, end: u64, total: &mut Total
         let fields = match (&inside, &name) {
             (&TOP, b"moov" | b"moof") | (b"moov", b"trak" | b"mvex" | b"udta") | (b"trak", b"mdia") | (b"mdia", b"minf") => Some(0),
             (b"minf", b"stbl" | b"dinf") | (b"moof", b"traf") | (b"meta", b"ilst") | (b"ilst", b"\xa9nam" | b"\xa9day" | b"covr" | b"desc") => Some(0),
+            (&TOP, b"emsg") => {
+                if next - body < 4 {
+                    return None;
+                }
+                let ok = match number(store, body, 1)? {
+                    0 => next - body >= 22 && has_two_nuls(store, body + 4, next - 16)?,
+                    1 => next - body >= 26 && has_two_nuls(store, body + 24, next)?,
+                    _ => false,
+                };
+                if !ok {
+                    return None;
+                }
+                None
+            }
+            (b"\xa9nam" | b"\xa9day" | b"covr" | b"desc", b"data") => {
+                if next - body < 8 {
+                    return None;
+                }
+                None
+            }
             (b"moov" | b"trak" | b"udta", b"meta") => Some(if count(0)? == 0 { 4 } else { 0 }),
             (b"stbl", b"stsd") | (b"dinf", b"dref") => Some(8),
             (b"stsd", b"avc1" | b"hvc1" | b"hev1") => Some(78),
-            (b"avc1", b"avcC") => return Some(()),
+            (b"avc1", b"avcC") => {
+                if next - body < 7 {
+                    return None;
+                }
+                let read = |at: u64, length: usize| if at > next || next - at < length as u64 { None } else { number(store, at, length) };
+                let mut at = body + 6;
+                for _ in 0..(read(body + 5, 1)? & 0x1f) {
+                    at = at.saturating_add(2).saturating_add(read(at, 2)?);
+                }
+                let pps = read(at, 1)?;
+                at = at.saturating_add(1);
+                for _ in 0..pps {
+                    at = at.saturating_add(2).saturating_add(read(at, 2)?);
+                }
+                return (at <= next).then_some(());
+            }
             (b"hvc1" | b"hev1", b"hvcC") => {
                 if next - body < 23 {
                     return None;
@@ -292,8 +346,9 @@ mod tests {
     #[test]
     fn checks_the_boxes_of_a_description_until_the_decoder_settings() {
         let entry = |rest: &[u8]| table(&bx(b"stsd", &[&[0; 8][..], &bx(b"avc1", &[&[0; 78][..], rest].concat())].concat()));
-        assert_eq!(counted(&entry(&[&bx(b"avcC", &[1; 9])[..], &[0; 4]].concat())), Some(7));
-        assert_eq!(counted(&entry(&[&bx(b"pasp", &[0; 8])[..], &bx(b"avcC", &[1; 9])].concat())), Some(8));
+        let avcc = [1, 0x42, 0, 0x1e, 0xff, 0xe0, 0];
+        assert_eq!(counted(&entry(&[&bx(b"avcC", &avcc)[..], &[0; 4]].concat())), Some(7));
+        assert_eq!(counted(&entry(&[&bx(b"pasp", &[0; 8])[..], &bx(b"avcC", &avcc)].concat())), Some(8));
         assert_eq!(counted(&entry(b"\0\0\0\0pasp")), None);
         assert_eq!(counted(&entry(&[])), Some(6));
         assert_eq!(counted(&table(&bx(b"stsd", &[0; 4]))), Some(5));
@@ -454,5 +509,87 @@ mod tests {
             assert!(kept as u64 <= total.items, "{kept} {}", total.items);
         }
         assert!(accepted * 2 > rounds && read * 4 > rounds, "{accepted} {read}");
+    }
+
+    #[test]
+    fn refuses_hostile_avcc_emsg_and_ilst_data_boxes() {
+        let ftyp = bx(b"ftyp", &[b"isom".as_slice(), &[0; 4], b"isom"].concat());
+        let avc = |body: &[u8]| {
+            [
+                ftyp.clone(),
+                table(&bx(
+                    b"stsd",
+                    &[
+                        &[0u8; 4][..],
+                        &1u32.to_be_bytes(),
+                        &bx(
+                            b"avc1",
+                            &[&[0u8; 78][..], &bx(b"avcC", body), &bx(b"free", &[0; 32])].concat(),
+                        ),
+                    ]
+                    .concat(),
+                )),
+            ]
+            .concat()
+        };
+        let mdir_hdlr = bx(b"hdlr", &[&[0u8; 8][..], b"mdir", &[0; 13]].concat());
+        let ilst_data = |body: &[u8]| {
+            [
+                ftyp.clone(),
+                bx(
+                    b"moov",
+                    &bx(
+                        b"udta",
+                        &bx(
+                            b"meta",
+                            &[
+                                &[0u8; 4][..],
+                                &mdir_hdlr,
+                                &bx(
+                                    b"ilst",
+                                    &[
+                                        &bx(b"covr", &bx(b"data", body))[..],
+                                        &bx(b"free", &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+                                    ]
+                                    .concat(),
+                                ),
+                            ]
+                            .concat(),
+                        ),
+                    ),
+                ),
+            ]
+            .concat()
+        };
+        let valid_avcc = avc(&[1, 0x42, 0, 0x1e, 0xff, 0xe1, 0, 2, 0x67, 0x42, 1, 0, 1, 0x68]);
+        let valid_emsg_v0 = [ftyp.clone(), bx(b"emsg", &[&[0u8; 4][..], b"a\0b\0", &[0; 16]].concat())].concat();
+        let valid_emsg_v1 = [ftyp.clone(), bx(b"emsg", &[&[1u8, 0, 0, 0][..], &[0; 20], b"a\0b\0"].concat())].concat();
+        let valid_data = ilst_data(&[0, 0, 0, 1, 0, 0, 0, 0]);
+        for (name, file) in [
+            ("valid_avcC", valid_avcc),
+            ("valid_emsg_v0", valid_emsg_v0),
+            ("valid_emsg_v1", valid_emsg_v1),
+            ("valid_data", valid_data),
+        ] {
+            let s = store(&file);
+            assert!(fits(&s, &mut Total::default()), "{name} should be accepted by boxes::fits");
+        }
+        let bad_cases = [
+            ("short_avcC", avc(&[1, 0x42, 0, 0x1e, 0xff, 0])),
+            ("oversized_sps", avc(&[1, 0x42, 0, 0x1e, 0xff, 1, 0, 10])),
+            ("missing_pps_count", avc(&[1, 0x42, 0, 0x1e, 0xff, 1, 0, 1, 0x67])),
+            ("oversized_pps", avc(&[1, 0x42, 0, 0x1e, 0xff, 0, 1, 0, 5, 0x68])),
+            ("short_emsg_v0", [ftyp.clone(), bx(b"emsg", &[0; 8]), bx(b"free", &[0; 64])].concat()),
+            ("unterminated_emsg_v0", [ftyp.clone(), bx(b"emsg", &[&[0u8; 4][..], &[b'a'; 24]].concat()), bx(b"free", &[0; 64])].concat()),
+            ("short_emsg_v1", [ftyp.clone(), bx(b"emsg", &[&[1u8, 0, 0, 0][..], &[0; 12]].concat()), bx(b"free", &[0; 64])].concat()),
+            ("unterminated_emsg_v1", [ftyp.clone(), bx(b"emsg", &[&[1u8, 0, 0, 0][..], &[0; 20], b"a\0bc"].concat()), bx(b"free", &[0; 64])].concat()),
+            ("bad_emsg_version", [ftyp.clone(), bx(b"emsg", &[&[2u8, 0, 0, 0][..], &[0; 32]].concat())].concat()),
+            ("empty_ilst_data", ilst_data(&[])),
+            ("short_ilst_data", ilst_data(&[0, 0, 0, 1, 0, 0, 0])),
+        ];
+        for (name, file) in bad_cases {
+            let s = store(&file);
+            assert!(!fits(&s, &mut Total::default()), "{name} should be rejected by boxes::fits");
+        }
     }
 }
