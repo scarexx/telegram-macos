@@ -37,42 +37,35 @@ public extension LinuxProcessShell {
     }
 }
 
-final class LinuxRunningApplication: PlatformRunningApplication {
-    private let pid: Int32
+final class LinuxRunningApplication: DesktopRunningApplication<LinuxActivationTarget> {
     private let shell: LinuxProcessShell
-    private let startTime: UInt64
-    let localizedName: String?
-    let bundleIdentifier: String?
+    private let name: String?
+    private let identifier: String?
 
     init?(pid: Int32, shell: LinuxProcessShell) {
         guard pid > 0, let process = LinuxProcessStatus(pid, readFile: shell.readFile) else { return nil }
-        self.pid = pid
         self.shell = shell
-        startTime = process.startTime
-        let command = shell.readFile("/proc/\(pid)/cmdline").map { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-        let executable = command?.split(separator: "/").last.map(String.init)
+        let executable = shell.readFile("/proc/\(pid)/cmdline").map { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }?.split(separator: "/").last.map(String.init)
         let entry = Self.desktopEntry(pid, executable, shell)
-        bundleIdentifier = entry?.id
-        localizedName = entry?.name ?? executable ?? process.name
+        (identifier, name) = (entry?.id, entry?.name ?? executable ?? process.name)
+        super.init(processIdentifier: pid, startTime: process.startTime, currentPID: { shell.currentPID }, liveStartTime: { LinuxProcessStatus(pid, readFile: shell.readFile)?.startTime })
     }
 
-    var isCurrent: Bool { pid == shell.currentPID }
-    var isTerminated: Bool { LinuxProcessStatus(pid, readFile: shell.readFile)?.startTime != startTime }
-    var canActivate: Bool { target != nil }
+    override var localizedName: String? { name }
+    override var bundleIdentifier: String? { identifier }
 
-    private var target: LinuxActivationTarget? {
-        guard !isTerminated, let target = shell.activationTarget(for: pid) else { return nil }
-        switch target {
-        case .wayland(let token): return token.isEmpty ? nil : target
-        case .x11(let windowID): return windowID == 0 ? nil : target
+    override func activationTarget() -> LinuxActivationTarget? {
+        switch shell.activationTarget(for: processIdentifier) {
+        case .wayland(let token) where !token.isEmpty: return .wayland(token: token)
+        case .x11(let windowID) where windowID != 0: return .x11(windowID: windowID)
+        default: return nil
         }
     }
 
-    func activate() {
+    override func activate(_ target: LinuxActivationTarget) {
         switch target {
-        case .wayland(let token): shell.sendXdgActivationToken(token, to: pid)
+        case .wayland(let token): shell.sendXdgActivationToken(token, to: processIdentifier)
         case .x11(let windowID): shell.requestNetActiveWindow(windowID)
-        case nil: break
         }
     }
 

@@ -66,60 +66,30 @@ public protocol WindowsProcessShell: AnyObject {
     func focus(_ handle: UInt) -> Bool
 }
 
-final class WindowsRunningApplication: PlatformRunningApplication {
-    private let processIdentifier: Int32
+final class WindowsRunningApplication: DesktopRunningApplication<WindowsWindowRecord> {
     private let shell: WindowsProcessShell
-    private let startTime: UInt64
     private let foreground: WindowsWindowRecord?
 
     init?(processIdentifier: Int32, shell: WindowsProcessShell, foreground: WindowsWindowRecord? = nil) {
-        guard processIdentifier > 0, let process = shell.process(processIdentifier) else { return nil }
-        if let foreground, foreground.processIdentifier != processIdentifier || foreground.handle == 0 {
-            return nil
-        }
-        self.processIdentifier = processIdentifier
+        guard processIdentifier > 0, let process = shell.process(processIdentifier),
+              foreground.map({ $0.processIdentifier == processIdentifier && $0.handle != 0 }) ?? true else { return nil }
         self.shell = shell
-        self.startTime = process.startTime
         self.foreground = foreground
+        super.init(processIdentifier: processIdentifier, startTime: process.startTime, currentPID: { shell.currentProcessIdentifier }, liveStartTime: { shell.process(processIdentifier)?.startTime })
     }
 
-    private var liveProcess: WindowsProcessRecord? {
-        guard let process = shell.process(processIdentifier), process.startTime == startTime else { return nil }
-        return process
-    }
+    private var liveProcess: WindowsProcessRecord? { shell.process(processIdentifier).flatMap { $0.startTime == startTime ? $0 : nil } }
+    override var localizedName: String? { foreground?.displayName.flatMap { $0.isEmpty ? nil : $0 } ?? liveProcess?.displayName }
+    override var bundleIdentifier: String? { foreground?.appUserModelID.flatMap { $0.isEmpty ? nil : $0 } ?? liveProcess?.appUserModelID }
 
-    var localizedName: String? {
-        if let name = foreground?.displayName, !name.isEmpty { return name }
-        return liveProcess?.displayName
-    }
-
-    var bundleIdentifier: String? {
-        if let identifier = foreground?.appUserModelID, !identifier.isEmpty { return identifier }
-        return liveProcess?.appUserModelID
-    }
-
-    var isCurrent: Bool { processIdentifier == shell.currentProcessIdentifier }
-
-    var isTerminated: Bool {
-        liveProcess == nil
-    }
-
-    var canActivate: Bool { !isTerminated && activationWindow() != nil }
-
-    func activate() {
-        guard !isTerminated, let window = activationWindow() else { return }
-        if window.isMinimized, !shell.restore(window.handle) { return }
-        _ = shell.focus(window.handle)
-    }
-
-    private func activationWindow() -> WindowsWindowRecord? {
+    override func activationTarget() -> WindowsWindowRecord? {
         let candidates = shell.windows(of: processIdentifier).filter(\.canReceiveActivation)
-        if let foreground, let match = candidates.first(where: { $0.handle == foreground.handle && !$0.isMinimized }) {
-            return match
-        }
-        let ready = candidates.filter { !$0.isMinimized }
-        let pool = ready.isEmpty ? candidates : ready
-        if let active = pool.first(where: \.isLastActive) { return active }
-        return pool.first
+        if let foreground, let match = candidates.first(where: { $0.handle == foreground.handle && !$0.isMinimized }) { return match }
+        let ready = candidates.filter { !$0.isMinimized }, pool = ready.isEmpty ? candidates : ready
+        return pool.first(where: \.isLastActive) ?? pool.first
+    }
+
+    override func activate(_ window: WindowsWindowRecord) {
+        if !window.isMinimized || shell.restore(window.handle) { _ = shell.focus(window.handle) }
     }
 }
